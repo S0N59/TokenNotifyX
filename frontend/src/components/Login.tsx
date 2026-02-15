@@ -1,12 +1,21 @@
 import { useState } from 'react';
 import { login } from '../api';
 
-export default function Login({ onLogin }) {
+type Props = {
+    onLogin: (token: string) => void;
+};
+
+function getErrorMessage(error: unknown) {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
+export default function Login({ onLogin }: Props) {
     const [token, setToken] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
 
-    const handleSubmit = async (e) => {
+    const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
         setLoading(true);
@@ -15,7 +24,8 @@ export default function Login({ onLogin }) {
             await login(token);
             onLogin(token);
         } catch (err) {
-            setError(err.message || 'Login failed. Please check your token.');
+            const message = getErrorMessage(err);
+            setError(message || 'Login failed. Please check your token.');
         } finally {
             setLoading(false);
         }
@@ -28,11 +38,7 @@ export default function Login({ onLogin }) {
                 <h1 className="login-title">Crypto Alerts</h1>
                 <p className="login-subtitle">Admin Panel</p>
 
-                {error && (
-                    <div className="login-error">
-                        {error}
-                    </div>
-                )}
+                {error && <div className="login-error">{error}</div>}
 
                 <form onSubmit={handleSubmit}>
                     <div className="form-group">
@@ -51,21 +57,14 @@ export default function Login({ onLogin }) {
                         />
                     </div>
 
-                    <button
-                        type="submit"
-                        className="btn btn-primary"
-                        style={{ width: '100%' }}
-                        disabled={loading || !token}
-                    >
+                    <button type="submit" className="btn btn-primary" style={{ width: '100%' }} disabled={loading || !token}>
                         {loading ? (
                             <>
                                 <span className="loading-spinner" style={{ width: '1rem', height: '1rem' }}></span>
                                 Authenticating...
                             </>
                         ) : (
-                            <>
-                                🔐 Login
-                            </>
+                            <>🔐 Login</>
                         )}
                     </button>
                 </form>
@@ -77,3 +76,4 @@ export default function Login({ onLogin }) {
         </div>
     );
 }
+

@@ -7,11 +7,21 @@ const { Pool } = pg;
 let pool;
 
 if (config.databaseUrl) {
+    // Optimization for Serverless (Vercel):
+    // 1. connectionTimeoutMillis: fail fast if DB is unreachable (2s) -> Increased to 10s for Supabase cold starts
+    // 2. idleTimeoutMillis: close idle connections quickly (10s) to not exhaust pool
+    // 3. max: keep pool size small (1-2) because every lambda has its own pool
+    
+    // Determine if we need SSL (Supabase/Vercel needs it, Local Docker does NOT)
+    const isLocal = process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('supabase');
+    const sslConfig = isLocal ? false : { rejectUnauthorized: false };
+
     pool = new Pool({
         connectionString: config.databaseUrl,
-        ssl: {
-            rejectUnauthorized: false // Required for Supabase/Neon in some envs
-        }
+        ssl: sslConfig,
+        connectionTimeoutMillis: 10000, // Increased to 10s to handle Supabase waking up
+        idleTimeoutMillis: 10000,
+        max: 2 
     });
 } else {
     console.error('DATABASE_URL is not set. Database features will fail.');
@@ -37,9 +47,16 @@ async function query(text, params) {
 }
 
 // Initialize database schema
+// OPTIMIZATION: On Vercel (serverless), we should assume schema exists to save time.
+// We only verify connection.
 async function initializeDatabase() {
     if (!config.databaseUrl) {
         console.warn('Skipping DB initialization: DATABASE_URL not set');
+        return;
+    }
+
+    // Optimization: Skip DDL on subsequent calls or if env says so
+    if (process.env.SKIP_DB_INIT === 'true') {
         return;
     }
 
@@ -47,85 +64,124 @@ async function initializeDatabase() {
     
     // Add a 5-second timeout to the connection attempt
     const connectionTimeout = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('Database connection timeout during initialization')), 5000)
+        setTimeout(() => reject(new Error('Database connection timeout during initialization')), 10000)
     );
 
     let client;
     try {
         client = await Promise.race([pool.connect(), connectionTimeout]);
-        await client.query('BEGIN');
-
-        // Alerts table
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS alerts (
-                id SERIAL PRIMARY KEY,
-                symbol TEXT NOT NULL,
-                percent_change REAL NOT NULL,
-                time_window_minutes INTEGER NOT NULL,
-                enabled INTEGER DEFAULT 1,
-                requires_confirmation INTEGER DEFAULT 0,
-                state TEXT DEFAULT 'idle',
-                telegram_user_id TEXT NOT NULL,
-                telegram_message_id TEXT,
-                last_triggered_at TIMESTAMP,
-                baseline_price REAL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
+        
+        // Simple check: if alerts table exists, we assume we are good.
+        // This saves 200ms-500ms on every cold start.
+        const res = await client.query(`
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables 
+                WHERE  table_schema = 'public'
+                AND    table_name   = 'alerts'
+            );
         `);
+        
+        if (res.rows[0].exists) {
+            console.log('[DB] Schema exists. checking migrations...');
+            // Don't return here! We need to run migrations below.
+        } else {
+            console.log('[DB] Running initial schema creation...');
+            await client.query('BEGIN');
 
-        // Allowed Telegram users
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS allowed_users (
-                id SERIAL PRIMARY KEY,
-                telegram_id TEXT UNIQUE NOT NULL,
-                username TEXT,
-                is_active INTEGER DEFAULT 1,
-                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        `);
+            // Alerts table
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id SERIAL PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    percent_change REAL NOT NULL,
+                    time_window_minutes INTEGER NOT NULL,
+                    enabled INTEGER DEFAULT 1,
+                    requires_confirmation INTEGER DEFAULT 0,
+                    state TEXT DEFAULT 'idle',
+                    telegram_user_id TEXT NOT NULL,
+                    telegram_message_id TEXT,
+                    last_triggered_at TIMESTAMP,
+                    baseline_price REAL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    type TEXT DEFAULT 'volatility', -- 'volatility' or 'periodic'
+                    next_trigger_at TIMESTAMP -- For periodic alerts
+                )
+            `);
 
-        // Alert history/logs
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS alert_history (
-                id SERIAL PRIMARY KEY,
-                alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
-                event_type TEXT NOT NULL,
-                old_state TEXT,
-                new_state TEXT,
-                metadata TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        `);
+            // Allowed Telegram users
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS allowed_users (
+                    id SERIAL PRIMARY KEY,
+                    telegram_id TEXT UNIQUE NOT NULL,
+                    username TEXT,
+                    is_active INTEGER DEFAULT 1,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
 
-        // Confirmation tracking
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS confirmations (
-                id SERIAL PRIMARY KEY,
-                alert_id INTEGER UNIQUE NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
-                confirmed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                message_id TEXT
-            )
-        `);
+            // Alert history/logs
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS alert_history (
+                    id SERIAL PRIMARY KEY,
+                    alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
+                    event_type TEXT NOT NULL,
+                    old_state TEXT,
+                    new_state TEXT,
+                    metadata TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
 
-        // Price history
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS price_history (
-                id SERIAL PRIMARY KEY,
-                symbol TEXT NOT NULL,
-                price REAL NOT NULL,
-                recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        `);
+            // Confirmation tracking
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS confirmations (
+                    id SERIAL PRIMARY KEY,
+                    alert_id INTEGER UNIQUE NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+                    confirmed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    message_id TEXT
+                )
+            `);
 
-        // Indices
-        await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_state ON alerts(state)`);
-        await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_enabled ON alerts(enabled)`);
-        await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(telegram_user_id)`);
-        await client.query(`CREATE INDEX IF NOT EXISTS idx_history_alert ON alert_history(alert_id)`);
-        await client.query(`CREATE INDEX IF NOT EXISTS idx_price_symbol ON price_history(symbol, recorded_at)`);
+            // Price history
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS price_history (
+                    id SERIAL PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
 
-        await client.query('COMMIT');
+            // Conversations (State persistence)
+            await client.query(`
+                CREATE TABLE IF NOT EXISTS conversations (
+                    user_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL DEFAULT 'idle',
+                    data TEXT DEFAULT '{}',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
+
+            // Indices
+            await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_state ON alerts(state)`);
+            await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_enabled ON alerts(enabled)`);
+            await client.query(`CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(telegram_user_id)`);
+            await client.query(`CREATE INDEX IF NOT EXISTS idx_history_alert ON alert_history(alert_id)`);
+            await client.query(`CREATE INDEX IF NOT EXISTS idx_price_symbol ON price_history(symbol, recorded_at)`);
+
+            await client.query('COMMIT');
+        }
+
+        // Always run migrations to ensure new columns exist
+        try {
+            await client.query(`ALTER TABLE alerts ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'volatility'`);
+            await client.query(`ALTER TABLE alerts ADD COLUMN IF NOT EXISTS next_trigger_at TIMESTAMP`);
+            await client.query(`ALTER TABLE alerts ALTER COLUMN requires_confirmation SET DEFAULT 0`);
+            console.log('[DB] Migrations applied successfully.');
+        } catch (e) {
+            console.error('Migration error (non-fatal):', e.message);
+        }
         console.log('Database initialized successfully (PostgreSQL)');
     } catch (e) {
         if (client) await client.query('ROLLBACK');
@@ -162,13 +218,24 @@ const alertQueries = {
     create: {
         run: async (params) => {
             const sql = `
-                INSERT INTO alerts (symbol, percent_change, time_window_minutes, enabled, requires_confirmation, telegram_user_id)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                INSERT INTO alerts (
+                    symbol, percent_change, time_window_minutes, 
+                    enabled, requires_confirmation, telegram_user_id,
+                    baseline_price, type, next_trigger_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 RETURNING id
             `;
             const values = [
-                params.symbol, params.percent_change, params.time_window_minutes,
-                params.enabled, params.requires_confirmation, params.telegram_user_id
+                params.symbol, 
+                params.percent_change, 
+                params.time_window_minutes,
+                params.enabled !== undefined ? params.enabled : 1, // Default to 1
+                params.requires_confirmation !== undefined ? params.requires_confirmation : 0, // Default to 0
+                params.telegram_user_id,
+                params.baseline_price,
+                params.type || 'volatility',
+                params.next_trigger_at
             ];
             const res = await query(sql, values);
             return { lastInsertRowid: res.rows[0].id };
@@ -243,6 +310,16 @@ const alertQueries = {
     delete: {
         run: async (id) => {
             await query('DELETE FROM alerts WHERE id = $1', [id]);
+        }
+    },
+
+    update: {
+        run: async (params) => {
+            const keys = Object.keys(params).filter(k => k !== 'id');
+            const setClause = keys.map((k, i) => `${k} = $${i + 2}`).join(', ');
+            const values = [params.id, ...keys.map(k => params[k])];
+            
+            await query(`UPDATE alerts SET ${setClause}, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, values);
         }
     },
 
@@ -395,6 +472,32 @@ const priceQueries = {
     }
 };
 
+// Conversation queries
+const conversationQueries = {
+    get: {
+        get: async (userId) => {
+            const res = await query('SELECT * FROM conversations WHERE user_id = $1', [userId]);
+            return res.rows[0];
+        }
+    },
+    upsert: {
+        run: async (params) => {
+            const sql = `
+                INSERT INTO conversations (user_id, state, data, updated_at)
+                VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+                ON CONFLICT (user_id) 
+                DO UPDATE SET state = $2, data = $3, updated_at = CURRENT_TIMESTAMP
+            `;
+            await query(sql, [params.user_id, params.state, params.data]);
+        }
+    },
+    delete: {
+        run: async (userId) => {
+            await query('DELETE FROM conversations WHERE user_id = $1', [userId]);
+        }
+    }
+};
+
 export {
     pool,
     query,
@@ -403,5 +506,6 @@ export {
     userQueries,
     historyQueries,
     confirmationQueries,
-    priceQueries
+    priceQueries,
+    conversationQueries
 };

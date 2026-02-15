@@ -1,33 +1,50 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { getHistory, getStats } from '../api';
+import type { HistoryEvent, Stats } from '../types';
 
-export default function HistoryView({ token }) {
-    const [history, setHistory] = useState([]);
-    const [stats, setStats] = useState(null);
+type Props = {
+    token: string;
+};
+
+function getErrorMessage(error: unknown) {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
+function normalizeHistory(data: unknown): HistoryEvent[] {
+    if (!Array.isArray(data)) return [];
+    return data.filter(Boolean) as HistoryEvent[];
+}
+
+function normalizeStats(data: unknown): Stats | null {
+    if (typeof data !== 'object' || data === null) return null;
+    return data as Stats;
+}
+
+export default function HistoryView({ token }: Props) {
+    const [history, setHistory] = useState<HistoryEvent[]>([]);
+    const [stats, setStats] = useState<Stats | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
 
     useEffect(() => {
-        loadData();
+        void loadData();
     }, []);
 
     const loadData = async () => {
         try {
             setLoading(true);
-            const [historyData, statsData] = await Promise.all([
-                getHistory(token),
-                getStats(token)
-            ]);
-            setHistory(historyData);
-            setStats(statsData);
+            const [historyData, statsData] = await Promise.all([getHistory(token), getStats(token)]);
+            setHistory(normalizeHistory(historyData));
+            setStats(normalizeStats(statsData));
         } catch (err) {
-            setError(err.message);
+            setError(getErrorMessage(err));
         } finally {
             setLoading(false);
         }
     };
 
-    const getEventIcon = (eventType) => {
+    const getEventIcon = (eventType: string) => {
         switch (eventType) {
             case 'CREATED':
                 return { icon: '➕', class: 'created' };
@@ -51,7 +68,7 @@ export default function HistoryView({ token }) {
         }
     };
 
-    const formatEventMessage = (event) => {
+    const formatEventMessage = (event: HistoryEvent) => {
         const symbol = event.symbol || 'Unknown';
         switch (event.event_type) {
             case 'CREATED':
@@ -87,7 +104,6 @@ export default function HistoryView({ token }) {
 
     return (
         <div>
-            {/* Stats Cards */}
             {stats && (
                 <div className="stats-grid">
                     <div className="card stat-card">
@@ -109,7 +125,6 @@ export default function HistoryView({ token }) {
                 </div>
             )}
 
-            {/* Event History */}
             <div className="card">
                 <div className="card-header">
                     <h3 className="card-title">📜 Event History</h3>
@@ -128,17 +143,13 @@ export default function HistoryView({ token }) {
                     </div>
                 ) : (
                     <div>
-                        {history.map(event => {
+                        {history.map((event) => {
                             const { icon, class: iconClass } = getEventIcon(event.event_type);
                             return (
                                 <div key={event.id} className="history-item">
-                                    <div className={`history-icon ${iconClass}`}>
-                                        {icon}
-                                    </div>
+                                    <div className={`history-icon ${iconClass}`}>{icon}</div>
                                     <div className="history-content">
-                                        <div className="history-title">
-                                            {formatEventMessage(event)}
-                                        </div>
+                                        <div className="history-title">{formatEventMessage(event)}</div>
                                         <div className="history-meta">
                                             {event.old_state && event.new_state && (
                                                 <span>
@@ -157,3 +168,4 @@ export default function HistoryView({ token }) {
         </div>
     );
 }
+

@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  # The Crypto Bot Application
+  app:
+    build: .
+    restart: always
+    container_name: crypto-bot
+    environment:
+      - NODE_ENV=production
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - ADMIN_TOKEN=${ADMIN_TOKEN}
+      - CRON_SECRET=${CRON_SECRET}
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgres@db:5432/crypto_bot}
+      - POLL_INTERVAL=${POLL_INTERVAL:-60}
+      - PORT=3001
+      # Enable Polling Mode for VPS (No Webhook needed!)
+      - TELEGRAM_POLLING=true
+    depends_on:
+      - db
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./logs:/app/logs
+
+  # PostgreSQL Database
+  db:
+    image: postgres:15-alpine
+    restart: always
+    container_name: crypto-db
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-crypto_bot}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+volumes:
+  postgres_data:

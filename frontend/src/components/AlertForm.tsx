@@ -1,23 +1,53 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { getSymbols, getUsers } from '../api';
+import type { Alert, User } from '../types';
 
-export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isTelegram }) {
-    const [symbols, setSymbols] = useState([]);
-    const [users, setUsers] = useState([]);
-    const DEFAULT_SYMBOLS = ['BTC', 'ETH', 'SOL', 'XRP', 'ADA', 'DOGE', 'DOT', 'MATIC', 'LINK', 'AVAX'];
-    const SYMBOL_EMOJIS = {
-        BTC: '🟠',
-        ETH: '🔷',
-        SOL: '🟣',
-        XRP: '⚪',
-        ADA: '🔵',
-        DOGE: '🐕',
-        DOT: '🔴',
-        MATIC: '💜',
-        LINK: '🔗',
-        AVAX: '🔺'
-    };
-    const [formData, setFormData] = useState({
+type AlertFormData = {
+    symbol: string;
+    percent_change: number | string;
+    time_window_minutes: number | string;
+    enabled: boolean;
+    requires_confirmation: boolean;
+    telegram_user_id: string;
+};
+
+type Props = {
+    token: string;
+    onSubmit: (alertData: Record<string, unknown>) => Promise<void>;
+    onCancel?: () => void;
+    editingAlert: Alert | null;
+    isTelegram: boolean;
+};
+
+const DEFAULT_SYMBOLS = ['BTC', 'ETH', 'SOL', 'XRP', 'ADA', 'DOGE', 'DOT', 'MATIC', 'LINK', 'AVAX'];
+
+const SYMBOL_EMOJIS: Record<string, string> = {
+    BTC: '🟠',
+    ETH: '🔷',
+    SOL: '🟣',
+    XRP: '⚪',
+    ADA: '🔵',
+    DOGE: '🐕',
+    DOT: '🔴',
+    MATIC: '💜',
+    LINK: '🔗',
+    AVAX: '🔺'
+};
+
+function getErrorMessage(error: unknown) {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
+function normalizeUsers(data: unknown): User[] {
+    if (!Array.isArray(data)) return [];
+    return data.filter(Boolean) as User[];
+}
+
+export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isTelegram }: Props) {
+    const [symbols, setSymbols] = useState<string[]>([]);
+    const [users, setUsers] = useState<User[]>([]);
+    const [formData, setFormData] = useState<AlertFormData>({
         symbol: 'BTC',
         percent_change: 5,
         time_window_minutes: 10,
@@ -29,7 +59,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
     const [error, setError] = useState('');
 
     useEffect(() => {
-        loadData();
+        void loadData();
     }, []);
 
     useEffect(() => {
@@ -43,48 +73,43 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                 telegram_user_id: editingAlert.telegram_user_id
             });
         } else if (isTelegram) {
-            // For Telegram Mini App, we don't need to select a user
-            // Set a placeholder value to satisfy any client-side checks
-            setFormData(prev => ({
+            setFormData((prev) => ({
                 ...prev,
-                telegram_user_id: 'me' 
+                telegram_user_id: 'me'
             }));
         }
     }, [editingAlert, isTelegram]);
 
     const loadData = async () => {
         try {
-            const promises = [getSymbols()];
-            // Only fetch users if not in Telegram Mini App mode (Admin mode)
+            const promises: Promise<unknown>[] = [getSymbols()];
             if (!isTelegram) {
                 promises.push(getUsers(token));
             }
-            
+
             const results = await Promise.all(promises);
-            const symbolsData = results[0];
-            const usersData = results[1]; // Will be undefined if not fetched
+            const symbolsData = results[0] as string[];
+            const usersData = results[1];
 
-            const normalizedSymbols = Array.isArray(symbolsData) && symbolsData.length > 0
-                ? symbolsData
-                : DEFAULT_SYMBOLS;
-
+            const normalizedSymbols = Array.isArray(symbolsData) && symbolsData.length > 0 ? symbolsData : DEFAULT_SYMBOLS;
             setSymbols(normalizedSymbols);
 
             if (!editingAlert && normalizedSymbols.length > 0) {
-                setFormData(prev => ({
+                setFormData((prev) => ({
                     ...prev,
                     symbol: normalizedSymbols.includes(prev.symbol) ? prev.symbol : normalizedSymbols[0]
                 }));
             }
-            
-            if (usersData) {
-                setUsers(usersData.filter(u => u.is_active));
 
-                // Set default user if available and not editing
-                if (!editingAlert && usersData.length > 0) {
-                    setFormData(prev => ({
+            if (usersData) {
+                const userList = normalizeUsers(usersData);
+                const activeUsers = userList.filter((u) => Boolean(u.is_active));
+                setUsers(activeUsers);
+
+                if (!editingAlert && userList.length > 0) {
+                    setFormData((prev) => ({
                         ...prev,
-                        telegram_user_id: usersData[0].telegram_id
+                        telegram_user_id: userList[0].telegram_id
                     }));
                 }
             }
@@ -93,15 +118,18 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
         }
     };
 
-    const handleChange = (e) => {
-        const { name, value, type, checked } = e.target;
-        setFormData(prev => ({
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+        const { name, value } = e.target;
+        const isCheckbox = e.target instanceof HTMLInputElement && e.target.type === 'checkbox';
+        const checked = e.target instanceof HTMLInputElement ? e.target.checked : false;
+
+        setFormData((prev) => ({
             ...prev,
-            [name]: type === 'checkbox' ? checked : value
+            [name]: isCheckbox ? checked : value
         }));
     };
 
-    const handleSubmit = async (e) => {
+    const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
         setLoading(true);
@@ -109,11 +137,11 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
         try {
             await onSubmit({
                 ...formData,
-                percent_change: parseFloat(formData.percent_change),
-                time_window_minutes: parseInt(formData.time_window_minutes, 10)
+                percent_change: parseFloat(String(formData.percent_change)),
+                time_window_minutes: parseInt(String(formData.time_window_minutes), 10)
             });
         } catch (err) {
-            setError(err.message);
+            setError(getErrorMessage(err));
         } finally {
             setLoading(false);
         }
@@ -122,9 +150,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
     return (
         <div className="card">
             <div className="card-header">
-                <h3 className="card-title">
-                    {editingAlert ? '✏️ Edit Alert' : '➕ Create New Alert'}
-                </h3>
+                <h3 className="card-title">{editingAlert ? '✏️ Edit Alert' : '➕ Create New Alert'}</h3>
                 {onCancel && (
                     <button className="btn btn-ghost btn-sm" onClick={onCancel}>
                         ✕ Cancel
@@ -132,11 +158,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                 )}
             </div>
 
-            {error && (
-                <div className="login-error mb-md">
-                    {error}
-                </div>
-            )}
+            {error && <div className="login-error mb-md">{error}</div>}
 
             <form onSubmit={handleSubmit}>
                 <div className="form-row">
@@ -152,7 +174,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                             onChange={handleChange}
                             required
                         >
-                            {symbols.map(s => (
+                            {symbols.map((s) => (
                                 <option key={s} value={s}>
                                     {SYMBOL_EMOJIS[s] || '💰'} {s}
                                 </option>
@@ -174,7 +196,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                                 required
                             >
                                 <option value="">Select user...</option>
-                                {users.map(u => (
+                                {users.map((u) => (
                                     <option key={u.telegram_id} value={u.telegram_id}>
                                         {u.username || u.telegram_id}
                                     </option>
@@ -227,12 +249,7 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                 <div className="form-row">
                     <div className="form-group">
                         <label className="form-checkbox">
-                            <input
-                                type="checkbox"
-                                name="enabled"
-                                checked={formData.enabled}
-                                onChange={handleChange}
-                            />
+                            <input type="checkbox" name="enabled" checked={formData.enabled} onChange={handleChange} />
                             <span>Enabled</span>
                         </label>
                     </div>
@@ -251,15 +268,12 @@ export default function AlertForm({ token, onSubmit, onCancel, editingAlert, isT
                 </div>
 
                 <div className="form-actions">
-                    <button
-                        type="submit"
-                        className="btn btn-primary"
-                        disabled={loading}
-                    >
-                        {loading ? 'Saving...' : (editingAlert ? 'Update Alert' : 'Create Alert')}
+                    <button type="submit" className="btn btn-primary" disabled={loading}>
+                        {loading ? 'Saving...' : editingAlert ? 'Update Alert' : 'Create Alert'}
                     </button>
                 </div>
             </form>
         </div>
     );
 }
+

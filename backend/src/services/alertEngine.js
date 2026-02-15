@@ -29,13 +29,17 @@ export async function checkPricesAndTriggerAlerts() {
     };
 
     try {
+        console.log(`[AlertEngine] Heartbeat: Checking alerts at ${new Date().toISOString()}`);
+
         // Get all active alerts
         const activeAlerts = await alertQueries.getActive.all();
 
         if (activeAlerts.length === 0) {
-            // console.log('[AlertEngine] No active alerts to check');
+            console.log('[AlertEngine] No active alerts found in DB.');
             return results;
         }
+
+        console.log(`[AlertEngine] Found ${activeAlerts.length} active alerts.`);
 
         // Get unique symbols from alerts
         const symbols = [...new Set(activeAlerts.map(a => a.symbol))];
@@ -48,7 +52,11 @@ export async function checkPricesAndTriggerAlerts() {
             results.checked++;
 
             try {
-                await checkSingleAlert(alert);
+                if (alert.type === 'periodic') {
+                    await checkPeriodicAlert(alert);
+                } else {
+                    await checkSingleAlert(alert);
+                }
             } catch (error) {
                 results.errors.push({ alertId: alert.id, error: error.message });
                 console.error(`[AlertEngine] Error checking alert ${alert.id}:`, error.message);
@@ -63,6 +71,72 @@ export async function checkPricesAndTriggerAlerts() {
         console.error('[AlertEngine] Error in checkPricesAndTriggerAlerts:', error);
         throw error;
     }
+}
+
+/**
+ * Check a periodic alert
+ */
+async function checkPeriodicAlert(alert) {
+    const now = Date.now(); // Using timestamp for easier comparison
+    const nextTrigger = alert.next_trigger_at ? new Date(alert.next_trigger_at).getTime() : 0;
+    
+    console.log(`[AlertEngine] Alert ${alert.id} (${alert.symbol}): Now=${now}, Next=${nextTrigger}, Diff=${(nextTrigger - now)/1000}s`);
+
+    // If never triggered or time passed
+    if (nextTrigger === 0 || now >= nextTrigger) {
+        console.log(`[AlertEngine] Checking periodic alert ${alert.id} for ${alert.symbol}`);
+        
+        let currentPrice = getCurrentPrice(alert.symbol);
+        
+        // Force fetch if missing
+        if (!currentPrice) {
+            console.log(`[AlertEngine] Cache miss for ${alert.symbol}, fetching...`);
+            await fetchPrices([alert.symbol]);
+            currentPrice = getCurrentPrice(alert.symbol);
+        }
+
+        if (!currentPrice) {
+            console.log(`[AlertEngine] Failed to get price for ${alert.symbol}, skipping.`);
+            return;
+        }
+
+        const baselinePrice = alert.baseline_price || currentPrice;
+        const percentChange = calculatePercentChange(baselinePrice, currentPrice);
+
+        // Send notification
+        console.log(`[AlertEngine] Sending periodic notification for ${alert.symbol}`);
+        // Pass true for isPeriodic
+        const messageId = await sendAlertMessage(alert, currentPrice, percentChange, baselinePrice, true);
+
+        if (messageId) {
+            // Calculate next trigger time from NOW (not from last scheduled time, to prevent catch-up bursts)
+            const intervalMinutes = alert.time_window_minutes || 60;
+            const nextTime = new Date(now + intervalMinutes * 60000);
+
+            // Update alert
+            await alertQueries.update.run({
+                id: alert.id,
+                baseline_price: currentPrice,
+                next_trigger_at: nextTime.toISOString(),
+                last_triggered_at: new Date().toISOString(),
+                telegram_message_id: messageId.toString()
+            });
+            
+            console.log(`[AlertEngine] Rescheduled ${alert.symbol} for ${nextTime.toISOString()}`);
+        } else {
+            console.log(`[AlertEngine] Failed to send notification for ${alert.symbol}, will retry next cycle.`);
+        }
+    }
+}
+
+async function updateNextTrigger(alert) {
+    const intervalMinutes = alert.time_window_minutes || 60; // Default 60m if missing
+    const nextTime = new Date(Date.now() + intervalMinutes * 60000);
+    
+    await alertQueries.update.run({
+        id: alert.id,
+        next_trigger_at: nextTime.toISOString()
+    });
 }
 
 /**
@@ -95,39 +169,37 @@ async function checkSingleAlert(alert) {
     if (alert.state === 'idle' && thresholdExceeded && directionMatches) {
         await transitionToTriggered(alert, currentPrice, percentChange, historicalPrice);
     }
-    // Note: We don't automatically transition back to idle - that's a design choice
-    // The alert stays triggered until user confirms or deletes
 }
 
 /**
- * Transition alert from idle to triggered state
+ * Handle state transition: idle -> triggered
  */
-async function transitionToTriggered(alert, currentPrice, percentChange, baselinePrice) {
-    console.log(`[AlertEngine] Triggering alert ${alert.id} for ${alert.symbol}`);
+async function transitionToTriggered(alert, currentPrice, percentChange, historicalPrice) {
+    // Send notification
+    // Note: Single alerts are NOT periodic, so we pass false for isPeriodic
+    const messageId = await sendAlertMessage(alert, currentPrice, percentChange, historicalPrice, false);
 
-    // Send Telegram notification
-    const messageId = await sendAlertMessage(alert, currentPrice, percentChange, baselinePrice);
+    if (messageId) {
+        // Update history
+        await historyQueries.create.run({
+            alert_id: alert.id,
+            event_type: 'TRIGGERED',
+            old_state: 'idle',
+            new_state: 'triggered', // Log as triggered
+            metadata: JSON.stringify({ price: currentPrice, change: percentChange })
+        });
 
-    // Update alert state
-    await alertQueries.updateTriggerInfo.run({
-        id: alert.id,
-        state: 'triggered',
-        telegram_message_id: messageId ? String(messageId) : null,
-        baseline_price: baselinePrice
-    });
-
-    // Log the transition
-    await historyQueries.create.run({
-        alert_id: alert.id,
-        event_type: 'TRIGGERED',
-        old_state: 'idle',
-        new_state: 'triggered',
-        metadata: JSON.stringify({
-            price: currentPrice,
-            percent_change: percentChange,
-            telegram_message_id: messageId
-        })
-    });
+        // IMPORTANT: We do NOT set state to 'triggered' anymore.
+        // We keep it 'idle' so it can trigger again immediately if conditions match.
+        // But we update 'last_triggered_at' and 'baseline_price' to reset the volatility window.
+        
+        await alertQueries.update.run({
+            id: alert.id,
+            last_triggered_at: new Date().toISOString(),
+            telegram_message_id: messageId.toString(),
+            baseline_price: currentPrice // Reset baseline to current price so we track NEW volatility from here
+        });
+    }
 }
 
 /**

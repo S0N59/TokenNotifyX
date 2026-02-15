@@ -234,7 +234,7 @@ app.use('/api/users', authMiddleware, usersRouter);
 app.use('/api/history', authMiddleware, historyRouter);
 
 // Telegram Webhook
-app.post('/api/telegram/webhook', (req, res) => {
+app.post('/api/telegram/webhook', async (req, res) => {
     try {
         const update = req.body;
         const message = update?.message || update?.edited_message || update?.channel_post;
@@ -251,7 +251,10 @@ app.post('/api/telegram/webhook', (req, res) => {
         };
 
         console.log('[Webhook] Received update:', JSON.stringify(req.body));
-        processUpdate(req.body);
+        
+        // IMPORTANT: We must await this for Vercel Serverless to complete execution
+        await processUpdate(req.body);
+        
         res.sendStatus(200);
     } catch (error) {
         console.error('Webhook processing error:', error);
@@ -261,19 +264,25 @@ app.post('/api/telegram/webhook', (req, res) => {
 
 // Cron endpoint for Vercel
 app.get('/api/cron/check-alerts', async (req, res) => {
-    // Advanced security: check for Admin Token OR Cron Secret
-    // Support Header (Authorization, x-cron-secret) or Query Param (secret)
+    // Auth: allow Admin token OR Cron secret via header or query param.
     const authHeader = req.headers.authorization;
     const cronHeader = req.headers['x-cron-secret'];
     const querySecret = req.query.secret;
 
-    const authorized = 
+    const effectiveCronSecret = config.cronSecret || config.adminToken;
+    const authorized =
         (authHeader === `Bearer ${config.adminToken}`) ||
-        (config.cronSecret && cronHeader === config.cronSecret) ||
-        (config.cronSecret && querySecret === config.cronSecret);
+        (effectiveCronSecret && cronHeader === effectiveCronSecret) ||
+        (effectiveCronSecret && querySecret === effectiveCronSecret);
 
     if (!authorized) {
-        return res.status(401).json({ error: 'Unauthorized' });
+        return res.status(401).json({
+            error: 'Unauthorized',
+            hint: {
+                header: 'Authorization: Bearer <ADMIN_TOKEN>',
+                query: 'GET /api/cron/check-alerts?secret=<CRON_SECRET or ADMIN_TOKEN>'
+            }
+        });
     }
     
     // Set a timeout for the cron execution (e.g., 55 seconds for Vercel Pro, but 9s for Hobby)

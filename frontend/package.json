@@ -7,6 +7,7 @@
         "dev": "vite",
         "build": "vite build",
         "preview": "vite preview",
+        "typecheck": "tsc -p tsconfig.json",
         "firebase": "firebase",
         "tunnel": "lt --port 3001"
     },
@@ -20,6 +21,7 @@
         "@vitejs/plugin-react": "^4.3.1",
         "firebase-tools": "^15.5.1",
         "localtunnel": "^2.0.2",
+        "typescript": "^5.8.2",
         "vite": "^5.4.2"
     }
 }

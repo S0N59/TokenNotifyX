@@ -1,8 +1,23 @@
-import { useState, useEffect } from 'react';
-import { getUsers, addUser, toggleUser, deleteUser } from '../api';
+import { useEffect, useState } from 'react';
+import { addUser, deleteUser, getUsers, toggleUser } from '../api';
+import type { User } from '../types';
 
-export default function UserManager({ token }) {
-    const [users, setUsers] = useState([]);
+type Props = {
+    token: string;
+};
+
+function getErrorMessage(error: unknown) {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
+function normalizeUsers(data: unknown): User[] {
+    if (!Array.isArray(data)) return [];
+    return data.filter(Boolean) as User[];
+}
+
+export default function UserManager({ token }: Props) {
+    const [users, setUsers] = useState<User[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [newUserId, setNewUserId] = useState('');
@@ -10,22 +25,22 @@ export default function UserManager({ token }) {
     const [adding, setAdding] = useState(false);
 
     useEffect(() => {
-        loadUsers();
+        void loadUsers();
     }, []);
 
     const loadUsers = async () => {
         try {
             setLoading(true);
             const data = await getUsers(token);
-            setUsers(data);
+            setUsers(normalizeUsers(data));
         } catch (err) {
-            setError(err.message);
+            setError(getErrorMessage(err));
         } finally {
             setLoading(false);
         }
     };
 
-    const handleAdd = async (e) => {
+    const handleAdd = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!newUserId.trim()) return;
 
@@ -37,31 +52,31 @@ export default function UserManager({ token }) {
             });
             setNewUserId('');
             setNewUsername('');
-            loadUsers();
+            void loadUsers();
         } catch (err) {
-            alert('Failed to add user: ' + err.message);
+            alert('Failed to add user: ' + getErrorMessage(err));
         } finally {
             setAdding(false);
         }
     };
 
-    const handleToggle = async (telegramId) => {
+    const handleToggle = async (telegramId: string) => {
         try {
             await toggleUser(token, telegramId);
-            loadUsers();
+            void loadUsers();
         } catch (err) {
-            alert('Failed to toggle user: ' + err.message);
+            alert('Failed to toggle user: ' + getErrorMessage(err));
         }
     };
 
-    const handleDelete = async (telegramId) => {
+    const handleDelete = async (telegramId: string) => {
         if (!confirm('Remove this user from the allowed list?')) return;
 
         try {
             await deleteUser(token, telegramId);
-            loadUsers();
+            void loadUsers();
         } catch (err) {
-            alert('Failed to delete user: ' + err.message);
+            alert('Failed to delete user: ' + getErrorMessage(err));
         }
     };
 
@@ -75,7 +90,6 @@ export default function UserManager({ token }) {
 
     return (
         <div>
-            {/* Add User Form */}
             <div className="card mb-md">
                 <div className="card-header">
                     <h3 className="card-title">➕ Add Allowed User</h3>
@@ -113,17 +127,12 @@ export default function UserManager({ token }) {
                             />
                         </div>
                     </div>
-                    <button
-                        type="submit"
-                        className="btn btn-primary"
-                        disabled={adding || !newUserId.trim()}
-                    >
+                    <button type="submit" className="btn btn-primary" disabled={adding || !newUserId.trim()}>
                         {adding ? 'Adding...' : '➕ Add User'}
                     </button>
                 </form>
             </div>
 
-            {/* User List */}
             <div className="card">
                 <div className="card-header">
                     <h3 className="card-title">👥 Allowed Users ({users.length})</h3>
@@ -149,7 +158,7 @@ export default function UserManager({ token }) {
                             </tr>
                         </thead>
                         <tbody>
-                            {users.map(user => (
+                            {users.map((user) => (
                                 <tr key={user.telegram_id}>
                                     <td className="font-mono">{user.telegram_id}</td>
                                     <td>{user.username || '-'}</td>
@@ -158,21 +167,13 @@ export default function UserManager({ token }) {
                                             {user.is_active ? '✅ Active' : '⏸️ Inactive'}
                                         </span>
                                     </td>
-                                    <td className="text-muted">
-                                        {new Date(user.added_at).toLocaleDateString()}
-                                    </td>
+                                    <td className="text-muted">{new Date(user.added_at).toLocaleDateString()}</td>
                                     <td>
                                         <div className="flex gap-sm">
-                                            <button
-                                                className="btn btn-ghost btn-sm"
-                                                onClick={() => handleToggle(user.telegram_id)}
-                                            >
+                                            <button className="btn btn-ghost btn-sm" onClick={() => handleToggle(user.telegram_id)}>
                                                 {user.is_active ? '⏸️' : '▶️'}
                                             </button>
-                                            <button
-                                                className="btn btn-danger btn-sm"
-                                                onClick={() => handleDelete(user.telegram_id)}
-                                            >
+                                            <button className="btn btn-danger btn-sm" onClick={() => handleDelete(user.telegram_id)}>
                                                 🗑️
                                             </button>
                                         </div>
@@ -186,3 +187,4 @@ export default function UserManager({ token }) {
         </div>
     );
 }
+
